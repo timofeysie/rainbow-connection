@@ -1,5 +1,5 @@
 # emoji os pico - Startup/connection indicator; white 5s then blue; red on BLE error
-VERSION = "0.5.6"
+VERSION = "0.5.7"
 
 # === Multiplayer Pairing ===
 # PAIR_NAME is this badge's slot name. A Zero pairs only if this value appears
@@ -156,6 +156,7 @@ _GAME_STATE_LABELS = {
     "wrong": "Wrong answer",
     "question_closed": "Question closed",
     "rounds_complete": "All rounds complete",
+    "countdown": "Next round countdown",
     "ready_prompt": "Ready for next question?",
     "ready": "Ready for next question",
     "wait": "Needs more time",
@@ -175,6 +176,7 @@ _GAME_CMD_TO_STATE = {
     "wrong": "wrong",
     "question_close": "question_closed",
     "rounds_complete": "rounds_complete",
+    "countdown": "countdown",
     "ready_prompt": "ready_prompt",
     "ready": "ready",
     "wait": "wait",
@@ -262,6 +264,83 @@ def _beat_start():
     if freq > 0:
         _tone_buzz.tone(freq)
         _beat_note_on = True
+
+
+# ── Next-round countdown (GAME:countdown:<s>) ────────────────────────────────
+# Leitner continuous flow: the next round opens by itself after the answer
+# reveal. The matrix shows the seconds left (5 4 3 2 1) with a short tone
+# pulse on each, in the colour of the answer (blue right, red wrong). Driven
+# from the main loop, so it never blocks BLE or NFC. When it runs out the
+# white 2×2 dot shows until GAME:question_open starts the beat.
+_COUNTDOWN_PULSE_HZ = 660
+_COUNTDOWN_LAST_PULSE_HZ = 880   # on "1": the round opens next
+_COUNTDOWN_PULSE_MS = 90
+
+_countdown_until_ms = 0
+_countdown_shown = 0       # digit on the matrix; 0 once the countdown ran out
+_countdown_colour = None
+_pulse_off_ms = 0          # when the current pulse stops; 0 = no pulse sounding
+_last_answer = None        # "correct" | "wrong" | None, for the countdown colour
+
+
+def _pulse_tone(freq):
+    """Start a short tone; _countdown_tick stops it after _COUNTDOWN_PULSE_MS."""
+    global _pulse_off_ms
+    if _tone_buzz is None:
+        return
+    _tone_buzz.tone(freq)
+    _pulse_off_ms = time.ticks_add(time.ticks_ms(), _COUNTDOWN_PULSE_MS) or 1
+
+
+def _pulse_stop():
+    """Silence a pulse that is still sounding (another state takes over)."""
+    global _pulse_off_ms
+    if _pulse_off_ms and _tone_buzz is not None:
+        _tone_buzz.noTone()
+    _pulse_off_ms = 0
+
+
+def _show_countdown_digit(digit):
+    """One digit, full matrix, in the answer's colour."""
+    matrix.pixelsFill(matrix.black())
+    matrix.drawChar(str(digit), 1, 0, _countdown_colour)
+    matrix.pixelsShow()
+
+
+def _countdown_start(seconds):
+    """Begin counting `seconds` down; the first digit and pulse are immediate."""
+    global _countdown_until_ms, _countdown_shown, _countdown_colour
+    _beat_pause()
+    if _last_answer == "correct":
+        _countdown_colour = matrix.blue()
+    elif _last_answer == "wrong":
+        _countdown_colour = matrix.red()
+    else:
+        _countdown_colour = matrix.white()
+    _countdown_until_ms = time.ticks_add(time.ticks_ms(), max(1, seconds) * 1000)
+    _countdown_shown = 0
+    _countdown_tick()
+
+
+def _countdown_tick():
+    """Advance the countdown. Call on every main-loop iteration."""
+    global _countdown_shown, _pulse_off_ms
+    now = time.ticks_ms()
+    if _pulse_off_ms and time.ticks_diff(now, _pulse_off_ms) >= 0:
+        _pulse_stop()
+    if _game_state != "countdown":
+        return
+    remaining_ms = time.ticks_diff(_countdown_until_ms, now)
+    if remaining_ms <= 0:
+        if _countdown_shown:
+            _countdown_shown = 0
+            _show_question_close()
+        return
+    digit = (remaining_ms + 999) // 1000
+    if digit != _countdown_shown:
+        _countdown_shown = digit
+        _show_countdown_digit(digit)
+        _pulse_tone(_COUNTDOWN_LAST_PULSE_HZ if digit == 1 else _COUNTDOWN_PULSE_HZ)
 
 
 def _show_game_mode():
@@ -385,14 +464,17 @@ def _show_loser():
 
 def _handle_game_command(subcommand: str):
     """Dispatch a GAME:<subcommand> received from the Zero via BLE."""
-    global _game_state, _game_nfc_display_until_ms
+    global _game_state, _game_nfc_display_until_ms, _last_answer
 
+    # GAME:countdown:<seconds> carries an argument.
+    subcommand, _, arg = subcommand.partition(":")
     state_id = _GAME_CMD_TO_STATE.get(subcommand)
     if state_id is None:
         print("[GAME] pico | unknown | unknown GAME command | {!r}".format(subcommand))
         return
 
     _game_nfc_display_until_ms = 0
+    _pulse_stop()
     detail_by_cmd = {
         "mode": "G glyph; BLE GAME:mode",
         "lobby": "yellow 4×4 + green/red choices; BLE GAME:lobby",
@@ -403,6 +485,7 @@ def _handle_game_command(subcommand: str):
         "wrong": "red X; BLE GAME:wrong",
         "question_close": "white 2×2 dot; BLE GAME:question_close",
         "rounds_complete": "yellow 4×4; BLE GAME:rounds_complete",
+        "countdown": "seconds left + tone pulse each; BLE GAME:countdown:" + arg,
         "ready_prompt": "green top-right + red bottom-right; BLE GAME:ready_prompt",
         "ready": "green top-right; BLE GAME:ready",
         "wait": "red bottom-right; BLE GAME:wait",
@@ -438,17 +521,20 @@ def _handle_game_command(subcommand: str):
 
     elif subcommand == "question_open":
         _game_state = "question_open"
+        _last_answer = None
         _show_question_open()
         _beat_start()
 
     elif subcommand == "correct":
         _game_state = "correct"
+        _last_answer = "correct"
         _beat_pause()
         _show_correct()
         _sound_correct()
 
     elif subcommand == "wrong":
         _game_state = "wrong"
+        _last_answer = "wrong"
         _beat_pause()
         _show_wrong()
         _sound_wrong()
@@ -465,18 +551,30 @@ def _handle_game_command(subcommand: str):
         _show_rounds_complete()
         _sound_rounds_complete()
 
+    elif subcommand == "countdown":
+        _game_state = "countdown"
+        try:
+            seconds = int(arg)
+        except ValueError:
+            seconds = 5
+        _countdown_start(seconds)
+
     elif subcommand == "ready_prompt":
+        # The beat belongs to question_open only (a round can close unanswered).
         _game_state = "ready_prompt"
+        _beat_pause()
         _show_ready_prompt()
         _sound_ready_prompt()
 
     elif subcommand == "ready":
         _game_state = "ready"
+        _beat_pause()
         _show_ready_response(True)
         _sound_ready()
 
     elif subcommand == "wait":
         _game_state = "wait"
+        _beat_pause()
         _show_ready_response(False)
         _sound_wait()
 
@@ -698,6 +796,7 @@ nfc_display_until_ms = 0
 # "correct"        — answered correctly this question
 # "wrong"          — answered incorrectly this question
 # "question_close" — between questions
+# "countdown"      — next round opens by itself; seconds shown, tone each
 # "ended"          — game finished (generic DONE scroll)
 # "winner" / "loser" — end-of-game celebration / consolation
 _game_state = None
@@ -1336,7 +1435,7 @@ print("Pairing: expects first write 'PAIR:" + PAIR_NAME + "', replies PAIR_OK:<v
 print("Supports emoji commands in format: 'MENU:POS:NEG' (after PAIR_OK)")
 print(
     "Game commands: GAME:mode/lobby/lobby_joined/active/question_open/"
-    "correct/wrong/question_close/rounds_complete/ready_prompt/ready/wait/"
+    "correct/wrong/question_close/countdown:<s>/rounds_complete/ready_prompt/ready/wait/"
     "ended/winner/loser "
     "— drives matrix display"
 )
@@ -1520,5 +1619,6 @@ while True:
             except Exception as _nfc_game_err:
                 print('NFC game poll error:', _nfc_game_err)
 
+    _countdown_tick()
     _beat_tick()
     sleep_ms(10)

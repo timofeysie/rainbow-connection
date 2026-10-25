@@ -1,6 +1,6 @@
 # -*- coding:utf-8 -*-
 # Emoji OS Zero
-VERSION = " v0.8.1"
+VERSION = " v0.8.2"
 # Normalized version string sent to the server (strip leading space / 'v').
 _CONTROLLER_VERSION = VERSION.strip().lstrip("v")
 # Pico badge version from the primary roster link's PAIR_OK:<version> reply.
@@ -236,6 +236,7 @@ _GAME_STATE_LABELS = {
     "wrong": "Wrong answer",
     "question_closed": "Question closed",
     "rounds_complete": "All rounds complete",
+    "countdown": "Next round countdown",
     "ready_prompt": "Ready for next question?",
     "ready": "Ready for next question",
     "wait": "Needs more time",
@@ -254,6 +255,7 @@ _GAME_CMD_TO_STATE = {
     "GAME:correct": "correct",
     "GAME:wrong": "wrong",
     "GAME:question_close": "question_closed",
+    "GAME:countdown": "countdown",
     "GAME:rounds_complete": "rounds_complete",
     "GAME:ready_prompt": "ready_prompt",
     "GAME:ready": "ready",
@@ -1637,7 +1639,8 @@ async def _ble_write_game_cmd(cmd: str, *, force: bool = False, badge_name=None)
     ``force`` is kept for call-site compatibility (ignored).
     """
     del force  # API compat; game BLE is never deferred
-    state_id = _GAME_CMD_TO_STATE.get(cmd)
+    # GAME:countdown:<s> carries an argument; the state is the command without it.
+    state_id = _GAME_CMD_TO_STATE.get(cmd) or _GAME_CMD_TO_STATE.get(cmd.rsplit(":", 1)[0])
     n = await ble_controller.write_roster(
         cmd.encode("utf-8"),
         label=cmd,
@@ -2019,8 +2022,24 @@ async def _ws_handle_event(event: dict):
         if _ws_question_phase == "complete":
             _log_game_state("rounds_complete", "final question closed")
             await _ble_write_game_cmd("GAME:rounds_complete")
+        elif event.get("autoNext"):
+            # Leitner: no ready / wait choice; question.countdown follows and
+            # the badge counts down into the next round.
+            _log_game_state("question_closed", "autoNext — waiting for question.countdown")
         else:
             await _ble_write_game_cmd("GAME:ready_prompt")
+
+    elif etype == "question.countdown":
+        # Leitner continuous flow: the next round opens by itself. The badge
+        # counts the seconds down with a tone pulse each (GAME:countdown:<s>).
+        if event.get("gameId") not in (None, _ws_game_id) or _ws_question_phase == "open":
+            return
+        seconds = max(1, round((event.get("opensInMs") or 5000) / 1000))
+        _log_game_state(
+            "countdown",
+            f"WS question.countdown reason={event.get('reason')} seconds={seconds}",
+        )
+        await _ble_write_game_cmd(f"GAME:countdown:{seconds}")
 
     elif etype == "game.ended":
         # The server sends one enriched game.ended per badge (player). Only the
