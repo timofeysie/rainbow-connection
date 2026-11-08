@@ -21,5 +21,5 @@ The 128×128 display:
 - Battery icon — body at x=104..124, nub at x=124..126, y=118..126. Flush to the right edge, 2 px margin.
 - Fill color — green (>50 %), amber (20–50 %), red (<20 %).
 - Wi-Fi indicator — centred at x=10, y=84..104, directly above the BLE indicator.
-- Wi-Fi color — green when a usable network route is available; red and crossed when disconnected.
+- Wi-Fi color — green when the WebSocket to the emoji server is connected; orange when the network is up but there is no server link (server down, wrong `SERVER_URL` or port, or reconnecting); red and crossed when there is no network route. The Zero logs `[NET] server link connected / not connected` on each change.
 - BLE indicator stays undisturbed in the bottom-left (x=2..18, y=110..126).

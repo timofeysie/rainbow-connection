@@ -1,6 +1,6 @@
 # -*- coding:utf-8 -*-
 # Emoji OS Zero
-VERSION = " v0.8.2"
+VERSION = " v0.8.3"
 # Normalized version string sent to the server (strip leading space / 'v').
 _CONTROLLER_VERSION = VERSION.strip().lstrip("v")
 # Pico badge version from the primary roster link's PAIR_OK:<version> reply.
@@ -94,6 +94,7 @@ threading.Thread(target=_battery_monitor, daemon=True).start()
 # deployed server
 # SERVER_URL = "https://emoji-staging.kogs.link"
 # Local server for testing
+# Find the ip address on a mac: echo "http://$(ipconfig getifaddr en0)"
 SERVER_URL = "http://192.168.68.55:3000"
 # Logical Pi Zero id (POST /api/status and /api/emoji).
 CONTROLLER_ID = "raspberry-pi-zero"
@@ -192,6 +193,18 @@ _ws_joined        = False  # True once the station has joined (KEY1 or snapshot)
 _joined_badges    = set()
 _join_pending     = False  # True after game.opened arrives; cleared by KEY1 join
 _ws_connected     = False  # True while the WS socket is open
+
+
+def _set_ws_connected(connected):
+    """Record the server WebSocket state and redraw the Wi-Fi icon when it changes."""
+    global _ws_connected, _network_indicator_dirty
+    if connected == _ws_connected:
+        return
+    _ws_connected = connected
+    _network_indicator_dirty = True
+    label = "connected" if connected else "not connected"
+    print(f"[NET] server link {label}", flush=True)
+
 # Question phase within an active game (drives Platform icon glyphs).
 # None = game active before round 1; "open" / "closed" between rounds;
 # "complete" after the final round closes but before the referee ends the game.
@@ -2111,7 +2124,6 @@ async def _ws_connect_loop():
     Connects to the server, sends controller.hello, then processes events.
     Reconnects with exponential backoff on any disconnect or error.
     """
-    global _ws_connected
     if not _WS_URL:
         print("[WS] _WS_URL is empty — WebSocket client disabled", flush=True)
         return
@@ -2132,7 +2144,7 @@ async def _ws_connect_loop():
             uri = f"{_WS_URL}/ws"
             print(f"[WS] connecting to {uri}", flush=True)
             async with _ws_lib.connect(uri, ping_interval=None) as ws:
-                _ws_connected = True
+                _set_ws_connected(True)
                 backoff = _WS_BACKOFF_MIN_S   # reset on successful connect
                 print("[WS] connected — sending controller.hello", flush=True)
                 hello = {
@@ -2161,7 +2173,7 @@ async def _ws_connect_loop():
                 flush=True,
             )
         finally:
-            _ws_connected = False
+            _set_ws_connected(False)
         await asyncio.sleep(backoff)
         backoff = min(backoff * 2, _WS_BACKOFF_MAX_S)
 
@@ -2928,13 +2940,19 @@ def draw_battery_indicator():
 
 
 def draw_network_indicator():
-    """Draw Wi-Fi route status directly above the BLE indicator.
+    """Draw network and server-link status directly above the BLE indicator.
 
-    Green Wi-Fi arcs mean the Zero has a usable network route. Red crossed
-    arcs mean it does not. This reports LAN routing independently of BLE state
-    and does not require the emoji server itself to be running.
+    Green Wi-Fi arcs: the WebSocket to the emoji server is connected.
+    Orange arcs: the Zero has a network route, but no server link (server
+    down, wrong SERVER_URL or port, or reconnecting).
+    Red crossed arcs: no network route. Independent of the BLE (Pico) state.
     """
-    color = (0, 200, 0) if _network_connected else (220, 40, 40)
+    if not _network_connected:
+        color = (220, 40, 40)
+    elif _ws_connected:
+        color = (0, 200, 0)
+    else:
+        color = (255, 140, 0)
     center_x = 10
 
     # Three compact Wi-Fi arcs aligned with the lower-left BLE indicator.
