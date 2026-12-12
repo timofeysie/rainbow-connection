@@ -1,6 +1,6 @@
 # -*- coding:utf-8 -*-
 # Emoji OS Zero
-VERSION = " v0.8.3"
+VERSION = " v0.8.4"
 # Normalized version string sent to the server (strip leading space / 'v').
 _CONTROLLER_VERSION = VERSION.strip().lstrip("v")
 # Pico badge version from the primary roster link's PAIR_OK:<version> reply.
@@ -922,14 +922,21 @@ class BLEController:
         else:
             targets = [self.links[name] for name in BADGE_NAMES]
 
-        ok = 0
         skipped = 0
+        up = []
         for link in targets:
             if not link.is_up():
                 skipped += 1
                 print(f"[BLE] skip '{link.badge_name}' for {label!r} (not connected)", flush=True)
                 continue
-            if await self.write_link(link, data, label=label):
+            up.append(link)
+        # Write every badge concurrently so they all react at the same moment.
+        results = await asyncio.gather(
+            *(self.write_link(link, data, label=label) for link in up)
+        )
+        ok = 0
+        for link, wrote in zip(up, results):
+            if wrote:
                 print(f"✓ Wrote {label!r} to '{link.badge_name}'", flush=True)
                 ok += 1
         if ok == 0 and skipped == len(targets):
@@ -1558,13 +1565,9 @@ def _station_result():
 def _current_game_cmd(badge_name=None):
     """GAME:* command for one badge (or the station when ``badge_name`` is None)."""
     if _ws_game_state == "completed":
-        outcome = _badge_end_outcomes.get(badge_name) if badge_name else None
-        outcome = outcome or _game_end_outcome
-        if outcome == "winner":
-            return "GAME:winner"
-        if outcome == "loser":
-            return "GAME:loser"
-        return "GAME:ended"
+        # The winner/loser/ended animation plays once on game.ended, then the
+        # badge settles on standby 'G'. Re-syncs must not replay it.
+        return "GAME:mode"
     result = _badge_results.get(badge_name) if badge_name else _station_result()
     if result == "correct":
         return "GAME:correct"
@@ -1754,16 +1757,10 @@ def _start_game_outcome_animation(is_winner: bool):
 
 def _game_mode_display_matrix():
     """Return the 8×8 matrix for the current Platform icon game state."""
-    # Winner/loser glyphs only while the server game is still completed.
-    # After Play Again → ready, stale _game_end_outcome must not keep fireworks.
+    # Game over: the outcome animation runs once (_start_game_outcome_animation),
+    # then the LCD settles on standby 'G' (with GAME OVER) until the next game.
     if _ws_game_state == "completed":
-        if _game_end_outcome == "winner":
-            return fireworks_animation.preview
-        if _game_end_outcome == "loser":
-            return rain_animation.preview
-        if _game_end_outcome == "ended":
-            return game_question_closed_matrix
-        return game_question_closed_matrix
+        return game_mode_matrix
     station_result = _station_result()
     if station_result == "correct":
         return game_correct_matrix
@@ -1879,6 +1876,43 @@ def _respond_to_ready_prompt(ready: bool) -> bool:
             ble_event_loop,
         )
     return True
+
+
+# Per-badge game.ended events arrive back to back; wait this long for the rest
+# so every badge (and the LCD) starts its winner / loser animation together.
+_GAME_END_SETTLE_S = 0.3
+_game_end_pending = set()  # badge names (None = whole station) awaiting send
+_game_end_flush_task = None
+
+
+def _queue_game_end_outcome(badge_name):
+    """Queue one badge's winner/loser; send the whole batch after a short settle."""
+    global _game_end_flush_task
+    _game_end_pending.add(badge_name)
+    if _game_end_flush_task is None or _game_end_flush_task.done():
+        _game_end_flush_task = asyncio.create_task(_flush_game_end_outcomes())
+
+
+async def _flush_game_end_outcomes():
+    """Send every queued GAME:winner / GAME:loser at once and start the LCD animation."""
+    await asyncio.sleep(_GAME_END_SETTLE_S)
+    pending = set(_game_end_pending)
+    _game_end_pending.clear()
+    if _ws_game_state != "completed":
+        return  # Play Again / new game arrived during the settle window
+    if None in pending:
+        # Older server: one station-level event — every badge shares the outcome.
+        pending = set(BADGE_NAMES)
+    if game_mode_active:
+        draw_display()
+    _start_game_outcome_animation(_game_end_outcome == "winner")
+    await asyncio.gather(*(
+        _ble_write_game_cmd(
+            "GAME:winner" if _badge_end_outcomes.get(name) == "winner" else "GAME:loser",
+            badge_name=name,
+        )
+        for name in pending
+    ))
 
 
 async def _ws_handle_event(event: dict):
@@ -2076,21 +2110,15 @@ async def _ws_handle_event(event: dict):
             station_outcome = (
                 "winner" if "winner" in _badge_end_outcomes.values() else "loser"
             )
-            station_changed = station_outcome != _game_end_outcome
             _game_end_outcome = station_outcome
             _log_game_state(
                 outcome,
                 f"WS game.ended badge={badge_name or 'all'} rank={event.get('rank')} "
                 f"score={event.get('score')}",
             )
-            if game_mode_active:
-                draw_display()
-            await _ble_write_game_cmd(
-                "GAME:winner" if outcome == "winner" else "GAME:loser",
-                badge_name=badge_name,
-            )
-            if station_changed:
-                _start_game_outcome_animation(station_outcome == "winner")
+            # The server sends one event per badge back to back; collect them
+            # and start every badge (and the LCD) together.
+            _queue_game_end_outcome(badge_name)
         else:
             _game_end_outcome = "ended"
             _log_game_state("game_ended", "WS game.ended")
@@ -2991,7 +3019,7 @@ def _game_status_label():
     """Optional secondary text over the Platform icon glyph.
 
     Most states are glyph-only (matching Pico). Keep an action hint for lobby
-    join, and GAME OVER when the game ends without a winner/loser enrichment.
+    join, and GAME OVER under the standby 'G' once the game has ended.
     """
     if not game_mode_active:
         return None, None
@@ -3009,9 +3037,7 @@ def _game_status_label():
         return "KEY1 READY  KEY3 WAIT", "yellow"
     if _ws_game_state == "active" and _ws_question_phase == "complete":
         return "ROUNDS COMPLETE", "yellow"
-    if _ws_game_state == "completed" and (
-        _game_end_outcome == "ended" or _game_end_outcome is None
-    ):
+    if _ws_game_state == "completed":
         return "GAME OVER", (200, 0, 0)
     return None, None
 

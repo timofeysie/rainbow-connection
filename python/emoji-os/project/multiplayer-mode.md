@@ -275,8 +275,8 @@ events and relays the appropriate `GAME:*` BLE command to the Pico:
 | `game.opened` | Set state → `lobby`; show join / do-not-join choices | `GAME:lobby` |
 | `game.started` | Set state → `active`; show green active | `GAME:active` |
 | `question.opened` | Save `questionId`; show `?` | `GAME:question_open` |
-| `question.closed` | Clear `questionId`; prompt ready/wait, or show yellow when `isFinalRound`. With `autoNext` (Leitner) no prompt: `question.countdown` follows | `GAME:ready_prompt`, `GAME:rounds_complete`, or nothing |
-| `question.countdown` | Leitner games only: the next round opens by itself in `opensInMs` | `GAME:countdown:<seconds>` |
+| `question.closed` | Clear `questionId`; prompt ready/wait, or show yellow when `isFinalRound`. With `autoNext` (rounds that open by themselves: Leitner games, and class games with `autoAdvance`) no prompt: `question.countdown` follows | `GAME:ready_prompt`, `GAME:rounds_complete`, or nothing |
+| `question.countdown` | Games whose rounds open by themselves (Leitner, or a class game with `autoAdvance`): the next round opens by itself in `opensInMs`, the game's reveal time (3–9 s, so one digit) | `GAME:countdown:<seconds>` |
 | `game.ended` | Set state → `completed` | `GAME:ended` (or winner/loser) |
 | `question.result` | Look up own pair in results (skip if already answered on scan) | `GAME:correct` or `GAME:wrong` |
 | `game.ended` enriched | Check `isWinner` flag | `GAME:winner` or `GAME:loser` |
@@ -299,11 +299,11 @@ pattern on its 8×8 LED matrix:
 | `GAME:countdown:<s>` | `"countdown"` | Seconds left (5 4 3 2 1), blue after a right answer, red after a wrong one, else white; then the white 2×2 dot. Question melody stopped | Until `GAME:question_open` |
 | `GAME:ready` | `"ready"` | Green 2×2 top-right | Until next command |
 | `GAME:wait` | `"wait"` | Red 2×2 bottom-right | Until next command |
-| `GAME:ended` | `"ended"` | Scrolls `DONE` then goes dark | One-shot then off |
+| `GAME:ended` | `"ended"` | Scrolls `DONE`, then standby `G` | One-shot, then `G` |
 | `GAME:correct` | `"correct"` | Blue filled circle | Until `question_close` / next |
 | `GAME:wrong` | `"wrong"` | Red X | Until `question_close` / next |
-| `GAME:winner` | `"winner"` | Fireworks animation | Until next / idle |
-| `GAME:loser` | `"loser"` | Rain animation | Until next / idle |
+| `GAME:winner` | `"winner"` | Fireworks animation, then standby `G` | One-shot, then `G` |
+| `GAME:loser` | `"loser"` | Rain animation, then standby `G` | One-shot, then `G` |
 
 ### NFC card scan flow
 
@@ -470,7 +470,7 @@ Step 8 rows (correct/wrong/winner/loser) are implemented.
 | 8 | **Wrong answer** | `wrong` | Red X | Red X | `x` (red) | `sound_wrong` — descending E4→A3 two-note (330→220 Hz) |
 | 9 | **Question closed** | `question_closed` | Small white 2×2 centre dot | White 2×2 + `KEY1 READY  KEY3 WAIT` | `circle-help` | `sound_question_closed` — gentle C5 ping (523 Hz, 150 ms) |
 | 10 | **Ready prompt** | `ready_prompt` | Green 2×2 top-right + red 2×2 bottom-right | White 2×2 + `KEY1 READY  KEY3 WAIT` | `circle-help` | `sound_ready_prompt` — two-note G4→C5 alert (392→523 Hz) |
-| 10a | **Next round countdown** (Leitner) | `countdown` | Seconds left, in the answer's colour | — | — | `sound_countdown` — 90 ms pulse each second: 660 Hz, 880 Hz on the last |
+| 10a | **Next round countdown** (rounds that open by themselves) | `countdown` | Seconds left, in the answer's colour | — | — | `sound_countdown` — 90 ms pulse each second: 660 Hz, 880 Hz on the last |
 | 11 | **Ready** | `ready` | Green 2×2 top-right | White 2×2 + `READY` | `circle-check` | `sound_ready` — single E5 positive beep (659 Hz, 200 ms) |
 | 12 | **Wait** | `wait` | Red 2×2 bottom-right | White 2×2 + `WAIT` | `circle-x` | `sound_wait` — single G3 low tone (196 Hz, 200 ms) |
 | 13 | **All rounds complete** | `rounds_complete` | Solid yellow 4×4 centre without choice corners | Solid yellow 4×4 centre + `ROUNDS COMPLETE` | Player: `Game complete`; referee can end game | `sound_rounds_complete` — four-note C4→E4→G4→C5 fanfare (262→330→392→523 Hz) |

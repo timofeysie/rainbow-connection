@@ -1,5 +1,5 @@
 # emoji os pico - Startup/connection indicator; white 5s then blue; red on BLE error
-VERSION = "0.5.7"
+VERSION = "0.5.8"
 
 # === Multiplayer Pairing ===
 # PAIR_NAME is this badge's slot name. A Zero pairs only if this value appears
@@ -462,9 +462,51 @@ def _show_loser():
     matrix.rain()
 
 
+def _return_to_game_mode():
+    """After an end-of-game animation, settle on the standby 'G' (no sound)."""
+    global _game_state
+    _game_state = "mode"
+    _show_game_mode()
+    _log_game_state("mode", "end-of-game animation finished — standby G")
+
+
+def _play_pending_game_end():
+    """Play a queued end-of-game animation + sound, then settle on standby 'G'."""
+    global _pending_game_end
+    outcome = _pending_game_end
+    _pending_game_end = None
+    if outcome == "winner":
+        _show_winner()
+        _sound_winner()
+    elif outcome == "loser":
+        _show_loser()
+        _sound_loser()
+    else:
+        _show_game_ended()
+        _sound_game_ended()
+    if _pending_game_end is not None:
+        return  # another end outcome arrived mid-animation; play it next
+    if _game_state == outcome:
+        _return_to_game_mode()
+        return
+    # A newer GAME:* arrived mid-animation and was drawn over — redraw it.
+    redraw = {
+        "mode": _show_game_mode,
+        "lobby": _show_game_lobby,
+        "lobby_joined": _show_game_lobby_joined,
+        "active": _show_game_active,
+        "question_open": _show_question_open,
+        "question_close": _show_question_close,
+        "rounds_complete": _show_rounds_complete,
+        "ready_prompt": _show_ready_prompt,
+    }.get(_game_state)
+    if redraw:
+        redraw()
+
+
 def _handle_game_command(subcommand: str):
     """Dispatch a GAME:<subcommand> received from the Zero via BLE."""
-    global _game_state, _game_nfc_display_until_ms, _last_answer
+    global _game_state, _game_nfc_display_until_ms, _last_answer, _pending_game_end
 
     # GAME:countdown:<seconds> carries an argument.
     subcommand, _, arg = subcommand.partition(":")
@@ -578,23 +620,13 @@ def _handle_game_command(subcommand: str):
         _show_ready_response(False)
         _sound_wait()
 
-    elif subcommand == "ended":
-        _game_state = "ended"
+    elif subcommand in ("ended", "winner", "loser"):
+        # Played from the main loop, not here: this runs inside the BLE write
+        # IRQ, and blocking it for the whole animation holds up the Zero's
+        # write — so its other badges would start one after another.
+        _game_state = subcommand
+        _pending_game_end = subcommand
         _beat_pause()
-        _show_game_ended()
-        _sound_game_ended()
-
-    elif subcommand == "winner":
-        _game_state = "winner"
-        _beat_pause()
-        _show_winner()
-        _sound_winner()
-
-    elif subcommand == "loser":
-        _game_state = "loser"
-        _beat_pause()
-        _show_loser()
-        _sound_loser()
 
 
 # ── Game sound snippets ──────────────────────────────────────────────────────
@@ -799,7 +831,10 @@ nfc_display_until_ms = 0
 # "countdown"      — next round opens by itself; seconds shown, tone each
 # "ended"          — game finished (generic DONE scroll)
 # "winner" / "loser" — end-of-game celebration / consolation
+#                    (all three settle back to "mode" / 'G' once the animation ends)
 _game_state = None
+# "ended" / "winner" / "loser" queued by GAME:* (BLE IRQ); played by the main loop.
+_pending_game_end = None
 # Monotonic ms timestamp; when elapsed, revert game-mode NFC display to question mark.
 _game_nfc_display_until_ms = 0
 
@@ -1445,6 +1480,9 @@ print("Legacy commands: ON, OFF, STATUS, BLINK (after PAIR_OK)")
 
 # === Main Loop ===
 while True:
+    if _pending_game_end:
+        _play_pending_game_end()
+
     # On first connection: light green 5s then blank (waiting for command)
     if p.did_just_connect():
         draw_center_indicator(LIGHT_GREEN)
