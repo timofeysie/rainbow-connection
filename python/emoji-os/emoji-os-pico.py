@@ -1,5 +1,5 @@
 # emoji os pico - Startup/connection indicator; white 5s then blue; red on BLE error
-VERSION = "0.5.8"
+VERSION = "0.5.9"
 
 # === Multiplayer Pairing ===
 # PAIR_NAME is this badge's slot name. A Zero pairs only if this value appears
@@ -157,6 +157,7 @@ _GAME_STATE_LABELS = {
     "question_closed": "Question closed",
     "rounds_complete": "All rounds complete",
     "countdown": "Next round countdown",
+    "paused": "Game paused",
     "ready_prompt": "Ready for next question?",
     "ready": "Ready for next question",
     "wait": "Needs more time",
@@ -177,6 +178,7 @@ _GAME_CMD_TO_STATE = {
     "question_close": "question_closed",
     "rounds_complete": "rounds_complete",
     "countdown": "countdown",
+    "paused": "paused",
     "ready_prompt": "ready_prompt",
     "ready": "ready",
     "wait": "wait",
@@ -377,6 +379,15 @@ def _show_game_active():
     matrix.pixelsShow()
 
 
+def _show_game_paused():
+    """White pause bars: the referee paused the game; NFC is off until resume."""
+    matrix.pixelsFill(matrix.black())
+    colour = matrix.white()
+    matrix.drawRectangleFill(1, 1, 2, 6, colour)
+    matrix.drawRectangleFill(5, 1, 6, 6, colour)
+    matrix.pixelsShow()
+
+
 def _show_question_open():
     """Question mark glyph: a question is open — scan ready."""
     draw_question_mark()
@@ -498,6 +509,7 @@ def _play_pending_game_end():
         "question_open": _show_question_open,
         "question_close": _show_question_close,
         "rounds_complete": _show_rounds_complete,
+        "paused": _show_game_paused,
         "ready_prompt": _show_ready_prompt,
     }.get(_game_state)
     if redraw:
@@ -528,6 +540,7 @@ def _handle_game_command(subcommand: str):
         "question_close": "white 2×2 dot; BLE GAME:question_close",
         "rounds_complete": "yellow 4×4; BLE GAME:rounds_complete",
         "countdown": "seconds left + tone pulse each; BLE GAME:countdown:" + arg,
+        "paused": "pause bars; NFC off; BLE GAME:paused",
         "ready_prompt": "green top-right + red bottom-right; BLE GAME:ready_prompt",
         "ready": "green top-right; BLE GAME:ready",
         "wait": "red bottom-right; BLE GAME:wait",
@@ -600,6 +613,14 @@ def _handle_game_command(subcommand: str):
         except ValueError:
             seconds = 5
         _countdown_start(seconds)
+
+    elif subcommand == "paused":
+        # NFC polling runs only in question_open, and _countdown_tick only in
+        # countdown, so this state alone stops both. The Zero re-sends this
+        # badge's state on resume.
+        _game_state = "paused"
+        _beat_pause()
+        _show_game_paused()
 
     elif subcommand == "ready_prompt":
         # The beat belongs to question_open only (a round can close unanswered).

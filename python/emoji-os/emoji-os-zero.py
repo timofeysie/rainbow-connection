@@ -1,6 +1,6 @@
 # -*- coding:utf-8 -*-
 # Emoji OS Zero
-VERSION = " v0.8.4"
+VERSION = " v0.8.5"
 # Normalized version string sent to the server (strip leading space / 'v').
 _CONTROLLER_VERSION = VERSION.strip().lstrip("v")
 # Pico badge version from the primary roster link's PAIR_OK:<version> reply.
@@ -185,7 +185,7 @@ else:
 # === WebSocket / Game state ===
 # Updated by the WS client as events arrive.
 _ws_game_id       = None   # str | None — current bound game
-_ws_game_state    = None   # "ready"|"lobby"|"active"|"completed"|None
+_ws_game_state    = None   # "ready"|"lobby"|"active"|"paused"|"completed"|None
 _ws_question_id   = None   # str | None — currently open question
 _ws_joined        = False  # True once the station has joined (KEY1 or snapshot)
 # Each roster badge is its own player. Badges the server has marked joined
@@ -250,6 +250,7 @@ _GAME_STATE_LABELS = {
     "question_closed": "Question closed",
     "rounds_complete": "All rounds complete",
     "countdown": "Next round countdown",
+    "paused": "Game paused",
     "ready_prompt": "Ready for next question?",
     "ready": "Ready for next question",
     "wait": "Needs more time",
@@ -269,6 +270,7 @@ _GAME_CMD_TO_STATE = {
     "GAME:wrong": "wrong",
     "GAME:question_close": "question_closed",
     "GAME:countdown": "countdown",
+    "GAME:paused": "paused",
     "GAME:rounds_complete": "rounds_complete",
     "GAME:ready_prompt": "ready_prompt",
     "GAME:ready": "ready",
@@ -481,6 +483,18 @@ game_active_matrix = [
     [' ', ' ', 'G', 'G', 'G', 'G', ' ', ' '],
     [' ', ' ', 'G', 'G', 'G', 'G', ' ', ' '],
     [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '],
+    [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '],
+]
+
+# Game paused: white pause bars (taps don't count until the referee resumes)
+game_paused_matrix = [
+    [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '],
+    [' ', 'W', 'W', ' ', ' ', 'W', 'W', ' '],
+    [' ', 'W', 'W', ' ', ' ', 'W', 'W', ' '],
+    [' ', 'W', 'W', ' ', ' ', 'W', 'W', ' '],
+    [' ', 'W', 'W', ' ', ' ', 'W', 'W', ' '],
+    [' ', 'W', 'W', ' ', ' ', 'W', 'W', ' '],
+    [' ', 'W', 'W', ' ', ' ', 'W', 'W', ' '],
     [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '],
 ]
 
@@ -1346,6 +1360,11 @@ def _relay_nfc_tag(card_uid: str, badge_name=None):
     """
     player = badge_name or PAIR_NAME
     src = f" badgeName={player}"
+    if _ws_game_state == "paused":
+        # Old Pico firmware ignores GAME:paused and keeps polling; the server
+        # would refuse the guess anyway (409).
+        print(f"[NFC] TAG {card_uid!r}{src} ignored — game paused", flush=True)
+        return
     if not _ws_game_id or not _ws_question_id:
         print(
             f"[NFC] TAG {card_uid!r}{src} ignored — no active game/question "
@@ -1568,6 +1587,9 @@ def _current_game_cmd(badge_name=None):
         # The winner/loser/ended animation plays once on game.ended, then the
         # badge settles on standby 'G'. Re-syncs must not replay it.
         return "GAME:mode"
+    if _ws_game_state == "paused":
+        # Round and answer state are kept; Resume re-syncs each badge from them.
+        return "GAME:paused"
     result = _badge_results.get(badge_name) if badge_name else _station_result()
     if result == "correct":
         return "GAME:correct"
@@ -1632,7 +1654,7 @@ async def _sync_badge_game_state(badge_name):
     """
     if (
         _ws_joined
-        and _ws_game_state in ("lobby", "active")
+        and _ws_game_state in ("lobby", "active", "paused")
         and badge_name not in _joined_badges
     ):
         _post_join([badge_name], f"late badge '{badge_name}'")
@@ -1657,6 +1679,11 @@ async def _ble_write_game_cmd(cmd: str, *, force: bool = False, badge_name=None)
     del force  # API compat; game BLE is never deferred
     # GAME:countdown:<s> carries an argument; the state is the command without it.
     state_id = _GAME_CMD_TO_STATE.get(cmd) or _GAME_CMD_TO_STATE.get(cmd.rsplit(":", 1)[0])
+    if _ws_game_state == "paused" and cmd != "GAME:paused":
+        # A round the referee closes while paused updates the state kept here;
+        # the badges stay paused and game.resumed re-syncs them.
+        _log_game_state(state_id or "paused", f"paused — holding {cmd}")
+        return
     n = await ble_controller.write_roster(
         cmd.encode("utf-8"),
         label=cmd,
@@ -1761,6 +1788,8 @@ def _game_mode_display_matrix():
     # then the LCD settles on standby 'G' (with GAME OVER) until the next game.
     if _ws_game_state == "completed":
         return game_mode_matrix
+    if _ws_game_state == "paused":
+        return game_paused_matrix
     station_result = _station_result()
     if station_result == "correct":
         return game_correct_matrix
@@ -1963,9 +1992,10 @@ async def _ws_handle_event(event: dict):
         # Snapshot welcome has no winner enrichment — clear sticky end UI so a
         # reconnect or re-entry after Play Again does not re-show fireworks.
         _clear_game_end_ui()
-        if _ws_game_state == "active" and _ws_question_id:
+        # Paused keeps the round phase so Resume can restore it.
+        if _ws_game_state in ("active", "paused") and _ws_question_id:
             _ws_question_phase = "open"
-        elif _ws_game_state == "active":
+        elif _ws_game_state in ("active", "paused"):
             _ws_question_phase = (
                 "complete" if event.get("roundsComplete") else "closed"
             )
@@ -2042,6 +2072,25 @@ async def _ws_handle_event(event: dict):
         if game_mode_active:
             draw_display()
         await _ble_write_game_cmd("GAME:active")
+
+    elif etype == "game.paused":
+        # Referee Pause (or, later, a hardware fault). The round stays open on
+        # the server; keep its state here so game.resumed can restore it.
+        if event.get("gameId") not in (None, _ws_game_id):
+            return
+        _ws_game_state = "paused"
+        _log_game_state("paused", f"WS game.paused reason={event.get('reason')}")
+        if game_mode_active:
+            draw_display()
+        await _ble_write_game_cmd("GAME:paused")
+
+    elif etype == "game.resumed":
+        if event.get("gameId") not in (None, _ws_game_id):
+            return
+        _ws_game_state = "active"
+        _log_game_state("active", "WS game.resumed")
+        # Each badge goes back to its own state (? / answered / between rounds).
+        await _apply_game_state_to_display()
 
     elif etype == "question.opened":
         _ws_question_id = event.get("questionId")
@@ -3025,6 +3074,8 @@ def _game_status_label():
         return None, None
     if _ws_game_state == "lobby" and not _ws_joined:
         return "KEY1 JOIN  KEY3 NO", "yellow"
+    if _ws_game_state == "paused":
+        return "PAUSED", "yellow"
     if _ws_game_state == "active" and _ws_question_phase == "open" and len(BADGE_NAMES) > 1:
         players = _player_badges()
         answered = sum(1 for name in players if name in _badges_answered)
