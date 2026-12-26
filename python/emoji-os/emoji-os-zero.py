@@ -192,6 +192,8 @@ _ws_joined        = False  # True once the station has joined (KEY1 or snapshot)
 # (KEY1 joins every connected badge; later badges auto-join on connect).
 _joined_badges    = set()
 _join_pending     = False  # True after game.opened arrives; cleared by KEY1 join
+_ws_auto_next     = False  # Last question.closed had autoNext: no ready / wait prompt
+_last_hw_report   = {}     # badge name → last HW: text (logged on change only)
 _ws_connected     = False  # True while the WS socket is open
 
 
@@ -1340,6 +1342,11 @@ def _on_pico_disconnect(client: BleakClient, badge_name=None):
 def _schedule_pair_answer(badge_name: str, is_correct: bool, detail: str):
     """Apply correct/wrong for one badge from any thread."""
     if ble_event_loop is None:
+        print(
+            f"[GAME] zero | card_scanned | Card scanned | answer not shown — "
+            f"BLE event loop not running; badge={badge_name} {detail}",
+            flush=True,
+        )
         return
     asyncio.run_coroutine_threadsafe(
         _apply_pair_answer(badge_name, is_correct, detail),
@@ -1426,8 +1433,10 @@ def _relay_nfc_tag(card_uid: str, badge_name=None):
                 kw["headers"] = API_HEADERS
             r = requests.post(url, **kw)
             snippet = (r.text or "").replace("\n", " ").strip()
-            if len(snippet) > 100:
-                snippet = snippet[:100] + "…"
+            # A refusal's reason comes after the error boilerplate: keep it.
+            limit = 100 if r.ok else 400
+            if len(snippet) > limit:
+                snippet = snippet[:limit] + "…"
             print(f"[API] response /api/guesses -> HTTP {r.status_code} {snippet}", flush=True)
             if not r.ok:
                 print(
@@ -1479,6 +1488,14 @@ def _on_pico_tx_notify(_sender: BleakGATTCharacteristic, data: bytearray, badge_
     try:
         text = bytes(data).decode("utf-8", "ignore").strip()
         src = f" badge={badge_name}" if badge_name else ""
+        if text.startswith("HW:"):
+            # NFC health, every 5 s from Pico firmware with the health monitor:
+            # log changes only. Relayed to the server in hardware-failures.md step 3.
+            key = badge_name or PAIR_NAME
+            if _last_hw_report.get(key) != text:
+                _last_hw_report[key] = text
+                print(f"[PICO→ZERO]{src} {text!r}", flush=True)
+            return
         print(f"[PICO→ZERO]{src} {text!r}", flush=True)
         if text.startswith("TAG:"):
             card_uid = text[4:]
@@ -1605,6 +1622,9 @@ def _current_game_cmd(badge_name=None):
     if _ws_game_state == "active" and _ws_question_phase == "complete":
         return "GAME:rounds_complete"
     if _ws_game_state == "active" and _ws_question_phase == "closed":
+        if _ws_auto_next:
+            # Rounds open by themselves (Leitner): the dot until question.countdown.
+            return "GAME:question_close"
         if _next_question_ready is True:
             return "GAME:ready"
         if _next_question_ready is False:
@@ -1950,6 +1970,7 @@ async def _ws_handle_event(event: dict):
     global _ws_question_phase
     global _next_question_ready
     global _game_end_outcome
+    global _ws_auto_next
 
     etype = event.get("type")
     print(f"[WS] event: {etype}", flush=True)
@@ -2112,6 +2133,7 @@ async def _ws_handle_event(event: dict):
         )
         _badge_results.clear()  # LCD / badges → white 2×2; answered set kept for skip
         _next_question_ready = None
+        _ws_auto_next = bool(event.get("autoNext"))
         _log_game_state("question_closed", "WS question.closed")
         if game_mode_active:
             draw_display()

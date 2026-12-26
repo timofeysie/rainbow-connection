@@ -115,18 +115,181 @@ def draw_center_indicator(rgb_tuple):
 # Uses the PiicoDev Prototyping Cable (Male). Over the 200mm cable the module
 # sometimes NAKs the first reset right after power-up — let it settle and retry.
 # rfid is None when the module is absent or wiring fails; NFC mode is a no-op.
+def _nfc_create():
+    return PiicoDev_RFID(bus=0, sda=Pin(16), scl=Pin(17), freq=100_000)
+
+
+def _nfc_err_name(exc):
+    """Short error name for HW:...;err= (EIO, ETIMEDOUT, ...)."""
+    if isinstance(exc, OSError) and exc.args:
+        code = exc.args[0]
+        try:
+            import errno
+            name = errno.errorcode.get(code, str(code))
+        except (ImportError, AttributeError):
+            name = str(code)
+    else:
+        name = type(exc).__name__
+    # ; and = separate HW: fields; the server keeps 40 characters.
+    return str(name).replace(";", ",").replace("=", ":")[:40]
+
+
 sleep_ms(200)
 rfid = None
+_nfc_boot_err = None
 for _nfc_attempt in range(5):
     try:
-        rfid = PiicoDev_RFID(bus=0, sda=Pin(16), scl=Pin(17), freq=100_000)
+        rfid = _nfc_create()
         print('NFC RFID module ready')
         break
     except OSError as _nfc_err:
+        _nfc_boot_err = _nfc_err_name(_nfc_err)
         print('RFID init attempt {} failed ({}); retrying...'.format(_nfc_attempt + 1, _nfc_err))
         sleep_ms(200)
 if rfid is None:
     print('RFID init failed after retries — NFC mode will be unavailable (check wiring/pull-ups)')
+
+# === NFC health (emoji-app docs/hardware/hardware-failures.md, section 2) ===
+# The reader is probed every NFC_PROBE_S whatever the game state, and polls
+# only run while it is ok. The state goes to the Zero as HW:nfc=<state>[;err=<name>]
+# every HW_REPORT_S (also a main-loop liveness signal) and on every change.
+NFC_PROBE_S = 3
+NFC_FAIL_AFTER = 2      # consecutive failed probes / polls → failed
+NFC_REINIT_S = 10       # while failed or missing, try to re-create the reader
+HW_REPORT_S = 5
+_NFC_I2C_ADDRESS = 0x2C  # PiicoDev RFID default
+_NFC_VERSION_REG = 0x37  # MFRC522 VersionReg: fixed per chip (0x91 / 0x92, clones 0x88 / 0xB2)
+
+_nfc_status = "ok" if rfid is not None else "missing"
+_nfc_error = None if rfid is not None else (_nfc_boot_err or "init")
+_nfc_version = None      # VersionReg read by the first good probe
+_nfc_version_readable = True
+_nfc_fail_count = 0
+_nfc_next_probe_ms = time.ticks_ms()
+_nfc_next_reinit_ms = time.ticks_add(time.ticks_ms(), NFC_REINIT_S * 1000)
+_hw_next_report_ms = time.ticks_ms()
+
+
+def _nfc_read_version():
+    """VersionReg over I2C; raises OSError when the bus fails."""
+    rreg = getattr(rfid, "_rreg", None)
+    if rreg is not None:
+        return rreg(_NFC_VERSION_REG)
+    i2c = getattr(rfid, "i2c")  # AttributeError: this library hides its bus
+    address = getattr(rfid, "address", _NFC_I2C_ADDRESS)
+    return i2c.readfrom_mem(address, _NFC_VERSION_REG, 1)[0]
+
+
+def _nfc_probe():
+    """None when the reader answers as it did before, else a short error name."""
+    global _nfc_version, _nfc_version_readable
+    if not _nfc_version_readable:
+        return None  # only the polls' errors can tell
+    try:
+        version = _nfc_read_version()
+    except AttributeError:
+        _nfc_version_readable = False
+        print("[NFC] health: VersionReg not readable with this library; only poll errors count")
+        return None
+    except Exception as exc:
+        return _nfc_err_name(exc)
+    if version in (0x00, 0xFF) or (_nfc_version is not None and version != _nfc_version):
+        return "ver:0x{:02X}".format(version)
+    if _nfc_version is None:
+        _nfc_version = version
+        print("[NFC] health: VersionReg 0x{:02X}".format(version))
+    return None
+
+
+def _nfc_set_status(status, error):
+    """Log and report a state change at once; redraw an open round's glyph."""
+    global _nfc_status, _nfc_error, _hw_next_report_ms
+    if status == _nfc_status and error == _nfc_error:
+        return
+    print("[NFC] health: {} → {}{}".format(
+        _nfc_status, status, " ({})".format(error) if error else ""))
+    _nfc_status, _nfc_error = status, error
+    _hw_next_report_ms = time.ticks_ms()
+    if _game_state == "question_open" and not _game_nfc_display_until_ms:
+        _show_question_open()
+
+
+def _nfc_failed_once(error):
+    """A failed probe or poll; NFC_FAIL_AFTER in a row mark the reader failed."""
+    global _nfc_fail_count, _nfc_next_reinit_ms
+    _nfc_fail_count += 1
+    if _nfc_status == "ok" and _nfc_fail_count >= NFC_FAIL_AFTER:
+        _nfc_next_reinit_ms = time.ticks_add(time.ticks_ms(), NFC_REINIT_S * 1000)
+        _nfc_set_status("failed", error)
+
+
+def _nfc_ok_once():
+    global _nfc_fail_count
+    _nfc_fail_count = 0
+
+
+def _nfc_reinit():
+    """Re-create the reader, so a reseated cable recovers without a reboot."""
+    global rfid, _nfc_version, _nfc_fail_count
+    try:
+        reader = _nfc_create()
+    except Exception as exc:
+        _nfc_set_status(_nfc_status, _nfc_err_name(exc))
+        return
+    rfid = reader
+    _nfc_version = None
+    _nfc_fail_count = 0
+    error = _nfc_probe()
+    if error:
+        _nfc_set_status(_nfc_status, error)
+        return
+    _nfc_set_status("ok", None)
+
+
+def _nfc_health_tick():
+    """Probe while ok, re-init while failed / missing. Call every main-loop pass."""
+    global _nfc_next_probe_ms, _nfc_next_reinit_ms
+    now = time.ticks_ms()
+    if _nfc_status == "ok":
+        if time.ticks_diff(now, _nfc_next_probe_ms) < 0:
+            return
+        _nfc_next_probe_ms = time.ticks_add(now, NFC_PROBE_S * 1000)
+        error = _nfc_probe()
+        if error:
+            _nfc_failed_once(error)
+        else:
+            _nfc_ok_once()
+        return
+    if time.ticks_diff(now, _nfc_next_reinit_ms) < 0:
+        return
+    _nfc_next_reinit_ms = time.ticks_add(now, NFC_REINIT_S * 1000)
+    _nfc_reinit()
+
+
+def _hw_report_text():
+    text = "HW:nfc=" + _nfc_status
+    if _nfc_error:
+        text += ";err=" + _nfc_error
+    return text
+
+
+def _hw_report_in(delay_ms):
+    """Schedule the next HW: report (safe from the BLE IRQ: it only sets a time)."""
+    global _hw_next_report_ms
+    _hw_next_report_ms = time.ticks_add(time.ticks_ms(), delay_ms)
+
+
+def _hw_report_tick():
+    """Send HW: to paired Zeros every HW_REPORT_S, or sooner when scheduled."""
+    global _hw_next_report_ms
+    now = time.ticks_ms()
+    if time.ticks_diff(now, _hw_next_report_ms) < 0:
+        return
+    _hw_next_report_ms = time.ticks_add(now, HW_REPORT_S * 1000)
+    try:
+        p.send_paired(_hw_report_text().encode())
+    except Exception as exc:
+        print("[NFC] HW report not sent:", exc)
 
 # === PiicoDev Buzzer Setup ===
 # Optional — game tones are silently disabled if the module is not connected.
@@ -389,8 +552,20 @@ def _show_game_paused():
 
 
 def _show_question_open():
-    """Question mark glyph: a question is open — scan ready."""
+    """Question mark glyph: a question is open — scan ready (struck through while NFC is down)."""
+    if _nfc_status == "ok":
+        draw_question_mark()
+    else:
+        _show_nfc_off()
+
+
+def _show_nfc_off():
+    """Question mark struck through in red: a round is open but the reader isn't working."""
     draw_question_mark()
+    red = matrix.red()
+    for i in range(8):
+        matrix.pixelSetXY(i, 7 - i, red)
+    matrix.pixelsShow()
 
 
 def _show_tap_ack():
@@ -1275,6 +1450,9 @@ class BLESimplePeripheral:
             try:
                 reply = f"PAIR_OK:{VERSION}".encode("utf-8")
                 self._ble.gatts_notify(conn_handle, self._handle_tx, reply)
+                # Not from here: the Zero takes the first notify after PAIR as
+                # the handshake reply, so HW: must not race PAIR_OK.
+                _hw_report_in(1000)
             except Exception as e:
                 print(f"✗ Failed to send PAIR_OK: {e}")
         else:
@@ -1288,6 +1466,12 @@ class BLESimplePeripheral:
         """Send data to connected central devices"""
         for conn_handle in self._connections:
             self._ble.gatts_notify(conn_handle, self._handle_tx, data)
+
+    def send_paired(self, data):
+        """Notify only centrals past PAIR_OK (one still pairing waits for PAIR_OK)."""
+        for conn_handle in self._connections:
+            if self._authenticated.get(conn_handle):
+                self._ble.gatts_notify(conn_handle, self._handle_tx, data)
 
     def is_connected(self):
         """Check if any central device is connected"""
@@ -1491,18 +1675,23 @@ print("Pairing: expects first write 'PAIR:" + PAIR_NAME + "', replies PAIR_OK:<v
 print("Supports emoji commands in format: 'MENU:POS:NEG' (after PAIR_OK)")
 print(
     "Game commands: GAME:mode/lobby/lobby_joined/active/question_open/"
-    "correct/wrong/question_close/countdown:<s>/rounds_complete/ready_prompt/ready/wait/"
+    "correct/wrong/question_close/countdown:<s>/paused/rounds_complete/ready_prompt/ready/wait/"
     "ended/winner/loser "
     "— drives matrix display"
 )
 print("NFC game mode: GAME:question_open activates TAG:<cardUid> notifies on NFC read")
 print("NFC legacy mode: menu=3 neg=4 — sends 'NFC:<card_id>' to Zero via BLE notify")
 print("Legacy commands: ON, OFF, STATUS, BLINK (after PAIR_OK)")
+print("NFC health: probe every {}s, HW:nfc=<ok|failed|missing>[;err=] every {}s; now {}".format(
+    NFC_PROBE_S, HW_REPORT_S, _hw_report_text()))
 
 # === Main Loop ===
 while True:
     if _pending_game_end:
         _play_pending_game_end()
+
+    _nfc_health_tick()
+    _hw_report_tick()
 
     # On first connection: light green 5s then blank (waiting for command)
     if p.did_just_connect():
@@ -1622,7 +1811,7 @@ while True:
                 draw_emoji()
 
     # === Legacy NFC polling (Zero sends menu 3, neg 4) — sends NFC: prefix ===
-    if nfc_mode_active and rfid is not None:
+    if nfc_mode_active and rfid is not None and _nfc_status == "ok":
         # Revert from circle/cross back to question mark after the display timer expires
         if nfc_display_state != "question" and time.ticks_diff(time.ticks_ms(), nfc_display_until_ms) >= 0:
             nfc_display_state = "question"
@@ -1636,32 +1825,44 @@ while True:
                     card_id = rfid.readID()
                     print('NFC (legacy) tag:', card_id)
                     if p.is_connected():
-                        p.send(('NFC:' + card_id).encode())
+                        try:
+                            p.send(('NFC:' + card_id).encode())
+                        except OSError as _send_err:
+                            print('NFC: card ID not sent — BLE notify failed ({})'.format(_send_err))
                     else:
                         print('NFC: not connected to Zero — card ID not sent')
+                _nfc_ok_once()
+            except OSError as _nfc_poll_err:
+                _nfc_failed_once(_nfc_err_name(_nfc_poll_err))
             except Exception as _nfc_poll_err:
                 print('NFC poll error:', _nfc_poll_err)
 
     # === Game mode NFC polling (GAME:question_open active) — sends TAG: prefix ===
-    if _game_state == "question_open" and rfid is not None:
+    if _game_state == "question_open":
         # Revert the scan-feedback indicator back to question mark after the timer.
         if _game_nfc_display_until_ms and \
                 time.ticks_diff(time.ticks_ms(), _game_nfc_display_until_ms) >= 0:
             _game_nfc_display_until_ms = 0
-            draw_question_mark()
+            _show_question_open()
 
         # Send TAG: only while showing the question mark (gate prevents duplicate sends
         # while the same card stays on the reader during the display-hold period).
-        if _game_nfc_display_until_ms == 0:
+        if _game_nfc_display_until_ms == 0 and rfid is not None and _nfc_status == "ok":
             try:
                 if rfid.tagPresent():
                     card_id = rfid.readID()
                     if p.is_connected():
-                        p.send(('TAG:' + card_id).encode())
-                        _log_game_state(
-                            "card_scanned",
-                            "TAG:{}; green 4×4 outline".format(card_id),
-                        )
+                        try:
+                            p.send(('TAG:' + card_id).encode())
+                            _log_game_state(
+                                "card_scanned",
+                                "TAG:{}; green 4×4 outline".format(card_id),
+                            )
+                        except OSError as _send_err:
+                            _log_game_state(
+                                "card_scanned",
+                                "TAG:{} not sent — BLE notify failed ({})".format(card_id, _send_err),
+                            )
                     else:
                         _log_game_state(
                             "card_scanned",
@@ -1675,6 +1876,9 @@ while True:
                     _game_nfc_display_until_ms = time.ticks_add(
                         time.ticks_ms(), NFC_PICO_RESULT_DISPLAY_S * 1000
                     )
+                _nfc_ok_once()
+            except OSError as _nfc_game_err:
+                _nfc_failed_once(_nfc_err_name(_nfc_game_err))
             except Exception as _nfc_game_err:
                 print('NFC game poll error:', _nfc_game_err)
 
