@@ -1,6 +1,6 @@
 # -*- coding:utf-8 -*-
 # Emoji OS Zero
-VERSION = " v0.9.0"
+VERSION = " v0.9.1"
 # Normalized version string sent to the server (strip leading space / 'v').
 _CONTROLLER_VERSION = VERSION.strip().lstrip("v")
 # Pico badge version from the primary roster link's PAIR_OK:<version> reply.
@@ -186,6 +186,7 @@ else:
 # Updated by the WS client as events arrive.
 _ws_game_id       = None   # str | None — current bound game
 _ws_game_state    = None   # "ready"|"lobby"|"active"|"paused"|"completed"|None
+_ws_pause_reason  = None   # "referee"|"hardware"|None — set while paused
 _ws_question_id   = None   # str | None — currently open question
 _ws_joined        = False  # True once the station has joined (KEY1 or snapshot)
 # Each roster badge is its own player. Badges the server has marked joined
@@ -547,6 +548,7 @@ class BadgeLink:
         self.intentional_disconnect = False
         self._pair_event = None
         self._pair_response = None
+        self.heartbeat_misses = 0
         self.reset_health()
 
     def reset_health(self):
@@ -1747,7 +1749,11 @@ async def _ble_write_game_cmd(cmd: str, *, force: bool = False, badge_name=None)
     if _ws_game_state == "paused" and cmd != "GAME:paused":
         # A round the referee closes while paused updates the state kept here;
         # the badges stay paused and game.resumed re-syncs them.
-        _log_game_state(state_id or "paused", f"paused — holding {cmd}")
+        print(
+            f"[PAUSED] holding {cmd}{f' for {badge_name!r}' if badge_name else ''} "
+            f"(paused by {_ws_pause_reason or 'referee'}; resume in the referee UI)",
+            flush=True,
+        )
         return
     n = await ble_controller.write_roster(
         cmd.encode("utf-8"),
@@ -2012,7 +2018,7 @@ async def _flush_game_end_outcomes():
 async def _ws_handle_event(event: dict):
     """Dispatch a single WebSocket event from the server."""
     global _ws_game_id, _ws_game_state, _ws_question_id, _ws_joined, _join_pending
-    global _ws_question_phase
+    global _ws_question_phase, _ws_pause_reason
     global _next_question_ready
     global _game_end_outcome
     global _ws_auto_next
@@ -2033,6 +2039,9 @@ async def _ws_handle_event(event: dict):
         raw_state = event.get("state")
         _ws_game_state = "ready" if raw_state in ("draft", "ready") else raw_state
         _ws_question_id = event.get("openQuestionId")
+        _ws_pause_reason = (
+            event.get("pauseReason") or "referee" if _ws_game_state == "paused" else None
+        )
         _ws_joined      = event.get("joined", False)
         _next_question_ready = event.get("readyForNextQuestion")
         # KEY1 join only works when lobby is open and we have not joined yet.
@@ -2068,7 +2077,8 @@ async def _ws_handle_event(event: dict):
         else:
             _ws_question_phase = None
         print(
-            f"[WS] welcome: game={_ws_game_id} state={_ws_game_state} "
+            f"[WS] welcome: game={_ws_game_id} state={_ws_game_state}"
+            f"{f' pauseReason={_ws_pause_reason}' if _ws_pause_reason else ''} "
             f"joined={_ws_joined} badges={_player_badges()} "
             f"join_pending={_join_pending}",
             flush=True,
@@ -2145,7 +2155,13 @@ async def _ws_handle_event(event: dict):
         if event.get("gameId") not in (None, _ws_game_id):
             return
         _ws_game_state = "paused"
-        _log_game_state("paused", f"WS game.paused reason={event.get('reason')}")
+        _ws_pause_reason = event.get("reason") or "referee"
+        _log_game_state("paused", f"WS game.paused reason={_ws_pause_reason}")
+        print(
+            f"[PAUSED] game paused by {_ws_pause_reason} — badges show pause bars; "
+            f"GAME:* and emoji commands are held until Resume in the referee UI",
+            flush=True,
+        )
         if game_mode_active:
             draw_display()
         await _ble_write_game_cmd("GAME:paused")
@@ -2154,7 +2170,9 @@ async def _ws_handle_event(event: dict):
         if event.get("gameId") not in (None, _ws_game_id):
             return
         _ws_game_state = "active"
+        _ws_pause_reason = None
         _log_game_state("active", "WS game.resumed")
+        print("[PAUSED] game resumed — re-syncing every badge", flush=True)
         # Each badge goes back to its own state (? / answered / between rounds).
         await _apply_game_state_to_display()
 
@@ -2328,6 +2346,10 @@ STATUS_LIVENESS_POST_S = 40.0
 # A Pico that has sent HW: reports and stops (main loop stuck while BLE still
 # answers) is reported as nfcStatus failed / no-report.
 HW_STALE_S = 15.0
+# Heartbeat STATUS writes are acknowledged (write with response) so a badge
+# that lost power fails them; this many misses in a row drop the link.
+HEARTBEAT_WRITE_TIMEOUT_S = 3.0
+HEARTBEAT_FAIL_AFTER = 2
 
 
 def _poll_pair_binding():
@@ -2357,6 +2379,7 @@ def _poll_pair_binding():
             "openQuestionId":       data.get("openQuestionId"),
             "readyForNextQuestion": data.get("readyForNextQuestion"),
             "roundsComplete":       data.get("roundsComplete", False),
+            "pauseReason":          data.get("pauseReason"),
         }
         if isinstance(data.get("players"), list):
             synthetic_event["players"] = data["players"]
@@ -2365,6 +2388,58 @@ def _poll_pair_binding():
                 _ws_handle_event(synthetic_event), ble_event_loop
             )
     threading.Thread(target=_fetch, daemon=True).start()
+
+
+async def _heartbeat_link(link):
+    """STATUS ping to one badge. HEARTBEAT_FAIL_AFTER misses in a row drop the link.
+
+    BlueZ may not report a badge that lost power as disconnected for a long
+    time (or at all), so Bleak's disconnected_callback never fires and the
+    server never hears ``disconnected``. A badge that stops answering is
+    treated as gone: posted ``disconnected`` and reconnected by the roster scan.
+    """
+    name = link.badge_name
+    try:
+        await asyncio.wait_for(
+            link.client.write_gatt_char(UART_RX_CHAR_UUID, b"STATUS", response=True),
+            timeout=HEARTBEAT_WRITE_TIMEOUT_S,
+        )
+    except Exception as exc:
+        link.heartbeat_misses += 1
+        reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else (str(exc) or type(exc).__name__)
+        print(
+            f"[BLE] heartbeat {link.heartbeat_misses}/{HEARTBEAT_FAIL_AFTER} missed "
+            f"for '{name}': {reason}",
+            flush=True,
+        )
+        if link.heartbeat_misses >= HEARTBEAT_FAIL_AFTER and link.is_up():
+            await _drop_silent_link(link, f"{link.heartbeat_misses} heartbeats missed")
+        return
+    if link.heartbeat_misses:
+        print(f"[BLE] heartbeat back for '{name}' after {link.heartbeat_misses} miss(es)", flush=True)
+    link.heartbeat_misses = 0
+
+
+async def _drop_silent_link(link, reason):
+    """Mark a badge that stopped answering as disconnected, then let the scan reconnect it."""
+    name = link.badge_name
+    print(f"⚠ Pico '{name}' not answering ({reason}) — treating as disconnected", flush=True)
+    link.connected = False
+    link.heartbeat_misses = 0
+    link.reset_health()
+    client = link.client
+    link.intentional_disconnect = True  # this side's drop: _on_pico_disconnect stays quiet
+    _sync_primary_pico_version()
+    _refresh_ble_status()
+    _post_slot_status(name, "disconnected")
+    ble_controller._log_roster()
+    if client is not None:
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=HEARTBEAT_WRITE_TIMEOUT_S)
+        except Exception as exc:
+            print(f"[BLE] '{name}' disconnect after silence: {exc or type(exc).__name__}", flush=True)
+    link.client = None
+    asyncio.ensure_future(_reconnect())
 
 
 async def _heartbeat_loop(interval_s: float = 5.0):
@@ -2382,15 +2457,11 @@ async def _heartbeat_loop(interval_s: float = 5.0):
     global _last_status_liveness_post, _last_ws_fallback_poll
     while True:
         await asyncio.sleep(interval_s)
-        for name, link in ble_controller.links.items():
-            if not link.is_up():
-                continue
-            try:
-                await link.client.write_gatt_char(UART_RX_CHAR_UUID, b"STATUS")
-            except Exception:
-                # The disconnected_callback will handle the clean-up;
-                # swallow the exception here to keep the loop alive.
-                print(f"[BLE] heartbeat write failed for '{name}'", flush=True)
+        up = [link for link in ble_controller.links.values() if link.is_up()]
+        # Concurrently and with a timeout: a write to a badge that lost power
+        # can block until BlueZ's own timeout, which would stall this whole
+        # loop (and the HW: watchdog and liveness posts below with it).
+        await asyncio.gather(*(_heartbeat_link(link) for link in up))
         nowm = time.monotonic()
         for name, link in ble_controller.links.items():
             if (
@@ -2797,6 +2868,15 @@ def send_emoji_to_pico(menu_val, pos_val, neg_val):
     """Send emoji selection to Pico via BLE"""
     global ble_event_loop
 
+    if _ws_game_state == "paused":
+        # The badge keeps its pause bars until Resume (the Zero LCD still shows it).
+        print(
+            f"[PAUSED] dropped emoji {menu_val}:{pos_val}:{neg_val} — game paused by "
+            f"{_ws_pause_reason or 'referee'}; resume in the referee UI",
+            flush=True,
+        )
+        return
+
     # Keep the badge on ? / NFC-ready while a question is open — do not overwrite
     # with a decorative emoji (Zero LCD can still show the chosen emoji).
     if _ws_question_id and _ws_question_phase == "open":
@@ -3160,7 +3240,9 @@ def _game_status_label():
     if _ws_game_state == "lobby" and not _ws_joined:
         return "KEY1 JOIN  KEY3 NO", "yellow"
     if _ws_game_state == "paused":
-        return "PAUSED", "yellow"
+        if _ws_pause_reason == "hardware":
+            return "PAUSED: HARDWARE", (220, 40, 40)
+        return "PAUSED: REFEREE", "yellow"
     if _ws_game_state == "active" and _ws_question_phase == "open" and len(BADGE_NAMES) > 1:
         players = _player_badges()
         answered = sum(1 for name in players if name in _badges_answered)

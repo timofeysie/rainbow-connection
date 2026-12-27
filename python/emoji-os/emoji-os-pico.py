@@ -1,5 +1,5 @@
 # emoji os pico - Startup/connection indicator; white 5s then blue; red on BLE error
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 # === Multiplayer Pairing ===
 # PAIR_NAME is this badge's slot name. A Zero pairs only if this value appears
@@ -168,6 +168,15 @@ _nfc_fail_count = 0
 _nfc_next_probe_ms = time.ticks_ms()
 _nfc_next_reinit_ms = time.ticks_add(time.ticks_ms(), NFC_REINIT_S * 1000)
 _hw_next_report_ms = time.ticks_ms()
+_hw_last_logged = None   # (text, paired count) of the last logged HW: send
+
+# The Zero writes STATUS every 5 s as a link heartbeat. Count them (the BLE
+# IRQ only increments) and print one summary line every HB_SUMMARY_S from the
+# main loop, with the badge's current state, instead of one line per ping.
+HB_SUMMARY_S = 60
+_hb_count = 0
+_hb_last_ms = None       # ticks_ms of the last STATUS heartbeat
+_hb_next_summary_ms = time.ticks_add(time.ticks_ms(), HB_SUMMARY_S * 1000)
 
 
 def _nfc_read_version():
@@ -281,15 +290,57 @@ def _hw_report_in(delay_ms):
 
 def _hw_report_tick():
     """Send HW: to paired Zeros every HW_REPORT_S, or sooner when scheduled."""
-    global _hw_next_report_ms
+    global _hw_next_report_ms, _hw_last_logged
     now = time.ticks_ms()
     if time.ticks_diff(now, _hw_next_report_ms) < 0:
         return
     _hw_next_report_ms = time.ticks_add(now, HW_REPORT_S * 1000)
+    text = _hw_report_text()
+    paired = _paired_count()
     try:
-        p.send_paired(_hw_report_text().encode())
+        p.send_paired(text.encode())
     except Exception as exc:
-        print("[NFC] HW report not sent:", exc)
+        print("[HW] report not sent:", exc)
+        return
+    # Every 5 s: log only when the report or the paired Zeros change.
+    if (text, paired) != _hw_last_logged:
+        _hw_last_logged = (text, paired)
+        if paired:
+            print("[HW] sending {} every {}s to {} paired Zero(s)".format(text, HW_REPORT_S, paired))
+        else:
+            print("[HW] {} (no paired Zero — not sent)".format(text))
+
+
+def _paired_count():
+    try:
+        return sum(1 for c in p._connections if p._authenticated.get(c))
+    except Exception:
+        return 0
+
+
+def _hb_note():
+    """A STATUS heartbeat from the Zero (BLE IRQ: count only, no printing)."""
+    global _hb_count, _hb_last_ms
+    _hb_count += 1
+    _hb_last_ms = time.ticks_ms()
+
+
+def _hb_summary_tick():
+    """One status line every HB_SUMMARY_S from the main loop."""
+    global _hb_count, _hb_next_summary_ms
+    now = time.ticks_ms()
+    if time.ticks_diff(now, _hb_next_summary_ms) < 0:
+        return
+    _hb_next_summary_ms = time.ticks_add(now, HB_SUMMARY_S * 1000)
+    if _hb_last_ms is None:
+        last = "never"
+    else:
+        last = "{}s ago".format(time.ticks_diff(now, _hb_last_ms) // 1000)
+    print("[HB] {} heartbeat(s) in {}s, last {} | game={} nfc={} paired={}".format(
+        _hb_count, HB_SUMMARY_S, last, _game_state or "-",
+        _nfc_status + ("({})".format(_nfc_error) if _nfc_error else ""),
+        _paired_count()))
+    _hb_count = 0
 
 # === PiicoDev Buzzer Setup ===
 # Optional — game tones are silently disabled if the module is not connected.
@@ -1509,6 +1560,10 @@ def handle_command(command_data):
     try:
         # Decode the command
         command = command_data.decode('utf-8').strip()
+        if command == "STATUS":
+            # Zero link heartbeat every 5 s: summarised by _hb_summary_tick.
+            _hb_note()
+            return
         print(f"✓ Received command: '{command}'")
         
         if ':' in command:
@@ -1682,6 +1737,7 @@ print(
 print("NFC game mode: GAME:question_open activates TAG:<cardUid> notifies on NFC read")
 print("NFC legacy mode: menu=3 neg=4 — sends 'NFC:<card_id>' to Zero via BLE notify")
 print("Legacy commands: ON, OFF, STATUS, BLINK (after PAIR_OK)")
+print("Zero STATUS heartbeats (every 5s) are summarised as one [HB] line every {}s".format(HB_SUMMARY_S))
 print("NFC health: probe every {}s, HW:nfc=<ok|failed|missing>[;err=] every {}s; now {}".format(
     NFC_PROBE_S, HW_REPORT_S, _hw_report_text()))
 
@@ -1696,6 +1752,7 @@ while True:
 
     _nfc_health_tick()
     _hw_report_tick()
+    _hb_summary_tick()
 
     # On first connection: light green 5s then blank (waiting for command)
     if p.did_just_connect():

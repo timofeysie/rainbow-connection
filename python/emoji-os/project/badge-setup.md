@@ -31,6 +31,22 @@ Name rules:
   truncated and the Zero will not find the badge.
 - A Pico whose name is not in any Zero's `BADGE_NAMES` is never connected.
 
+## NFC cards
+
+In the same pair_config.py we also have a backup hardwired card NFC_CARD_MAP_LOCAL object that looks like this currently:
+
+```py
+NFC_CARD_MAP_LOCAL = {
+    "5B:6F:B8:08": {"name": "R12 - Monkey", "display": "circle"},
+    "DB:93:B7:08": {"name": "W3 - Clown",   "display": "x"},
+    "2B:73:B8:08": {"name": "12",    "display": "A", "slotLabel": "A"},
+    "4B:71:B8:08": {"name": "11",   "display": "B",   "slotLabel": "B"},
+    "DB:69:B8:08": {"name": "10",    "display": "C",  "slotLabel": "C"},
+    "1B:5D:B8:08": {"name": "D", "display": "D",     "slotLabel": "D"},
+    "CB:61:B8:08": {"name": "9",     "display": "E",     "slotLabel": "5"},
+}
+```
+
 ## Buttonless badges
 
 A Mode 2 badge does not need buttons. The Zero is the only input device:
@@ -68,7 +84,7 @@ In emoji-app **Badges**, the station card shows a `white-2` slot as
 
 ## Required files
 
-rainbow-connection\python\emoji-os\emoji-os-pico.py
+rainbow-connection\python\emoji-os\emoji-os-pico.py (saved as main.py)
 rainbow-connection\python\emoji-os\emojis.py
 rainbow-connection\python\emoji-os\large_image.py
 rainbow-connection\python\emoji-os\ble_advertising.py
