@@ -1,6 +1,6 @@
 # -*- coding:utf-8 -*-
 # Emoji OS Zero
-VERSION = " v0.8.5"
+VERSION = " v0.9.0"
 # Normalized version string sent to the server (strip leading space / 'v').
 _CONTROLLER_VERSION = VERSION.strip().lstrip("v")
 # Pico badge version from the primary roster link's PAIR_OK:<version> reply.
@@ -193,7 +193,6 @@ _ws_joined        = False  # True once the station has joined (KEY1 or snapshot)
 _joined_badges    = set()
 _join_pending     = False  # True after game.opened arrives; cleared by KEY1 join
 _ws_auto_next     = False  # Last question.closed had autoNext: no ready / wait prompt
-_last_hw_report   = {}     # badge name → last HW: text (logged on change only)
 _ws_connected     = False  # True while the WS socket is open
 
 
@@ -548,6 +547,14 @@ class BadgeLink:
         self.intentional_disconnect = False
         self._pair_event = None
         self._pair_response = None
+        self.reset_health()
+
+    def reset_health(self):
+        """NFC health from the Pico's HW: reports; unknown until the first one
+        (and for Pico firmware that never sends one)."""
+        self.nfc_status = "unknown"
+        self.nfc_error = None
+        self.last_hw_at = None  # time.monotonic() of the last HW: report
 
     def is_up(self):
         return bool(self.connected and self.client and self.client.is_connected)
@@ -789,6 +796,7 @@ class BLEController:
                 return False
 
             link.connected = True
+            link.reset_health()
             _sync_primary_pico_version()
             _refresh_ble_status()
             print(
@@ -1066,6 +1074,41 @@ def _resolve_slot_badge_id(badge_name):
     return "unknown"
 
 
+def _slot_nfc_label(badge_name):
+    link = ble_controller.links.get(badge_name)
+    if not link:
+        return "unknown"
+    return link.nfc_status + (f"({link.nfc_error})" if link.nfc_error else "")
+
+
+def _apply_hw_report(badge_name, text):
+    """HW:nfc=<ok|failed|missing>[;err=<name>] from a Pico: post the slot at once on a change."""
+    link = ble_controller.links.get(badge_name or (BADGE_NAMES[0] if BADGE_NAMES else None))
+    if not link:
+        return
+    link.last_hw_at = time.monotonic()
+    fields = {}
+    for part in text[len("HW:"):].split(";"):
+        key, sep, value = part.partition("=")
+        if sep:
+            fields[key.strip()] = value.strip()
+    status = fields.get("nfc")
+    if status not in ("ok", "failed", "missing"):
+        print(f"[HW] '{link.badge_name}' unreadable report {text!r}", flush=True)
+        return
+    error = fields.get("err") or None
+    if (status, error) == (link.nfc_status, link.nfc_error):
+        return
+    print(
+        f"[HW] '{link.badge_name}' nfc {_slot_nfc_label(link.badge_name)} → "
+        f"{status}{f'({error})' if error else ''}",
+        flush=True,
+    )
+    link.nfc_status, link.nfc_error = status, error
+    if link.is_up():
+        _post_slot_status(link.badge_name, "connected")
+
+
 def _slot_pico_version(badge_name):
     link = ble_controller.links.get(badge_name)
     if link:
@@ -1156,6 +1199,10 @@ def _status_payload(ble_status: str, badge_name=None):
     }
     if _battery_percent is not None:
         payload["batteryLevel"] = _battery_percent
+    link = ble_controller.links.get(name)
+    payload["nfcStatus"] = link.nfc_status if link else "unknown"
+    if link and link.nfc_error:
+        payload["nfcError"] = link.nfc_error[:40]
     return payload
 
 
@@ -1165,7 +1212,7 @@ def _post_slot_status(badge_name, ble_status):
     print(
         f"[STATUS] badgeName='{name}' bleStatus={ble_status} "
         f"badgeId={_resolve_slot_badge_id(name)} "
-        f"picoVersion={_slot_pico_version(name)}",
+        f"picoVersion={_slot_pico_version(name)} nfc={_slot_nfc_label(name)}",
         flush=True,
     )
     post_to_server("/api/status", _status_payload(ble_status, badge_name=name))
@@ -1320,6 +1367,8 @@ def _on_pico_disconnect(client: BleakClient, badge_name=None):
     """Bleak calls this (sync) when one roster BLE link is lost."""
     name = badge_name or "?"
     link = ble_controller.links.get(badge_name) if badge_name else None
+    if link:
+        link.reset_health()
     if link and link.intentional_disconnect:
         link.intentional_disconnect = False
         link.connected = False
@@ -1489,12 +1538,8 @@ def _on_pico_tx_notify(_sender: BleakGATTCharacteristic, data: bytearray, badge_
         text = bytes(data).decode("utf-8", "ignore").strip()
         src = f" badge={badge_name}" if badge_name else ""
         if text.startswith("HW:"):
-            # NFC health, every 5 s from Pico firmware with the health monitor:
-            # log changes only. Relayed to the server in hardware-failures.md step 3.
-            key = badge_name or PAIR_NAME
-            if _last_hw_report.get(key) != text:
-                _last_hw_report[key] = text
-                print(f"[PICO→ZERO]{src} {text!r}", flush=True)
+            # Every 5 s: logged by _apply_hw_report on a change only.
+            _apply_hw_report(badge_name, text)
             return
         print(f"[PICO→ZERO]{src} {text!r}", flush=True)
         if text.startswith("TAG:"):
@@ -2280,6 +2325,9 @@ async def _ws_connect_loop():
 _last_status_liveness_post = 0.0
 # POST /api/status while connected at least this often so the dashboard can detect power loss.
 STATUS_LIVENESS_POST_S = 40.0
+# A Pico that has sent HW: reports and stops (main loop stuck while BLE still
+# answers) is reported as nfcStatus failed / no-report.
+HW_STALE_S = 15.0
 
 
 def _poll_pair_binding():
@@ -2343,6 +2391,21 @@ async def _heartbeat_loop(interval_s: float = 5.0):
                 # The disconnected_callback will handle the clean-up;
                 # swallow the exception here to keep the loop alive.
                 print(f"[BLE] heartbeat write failed for '{name}'", flush=True)
+        nowm = time.monotonic()
+        for name, link in ble_controller.links.items():
+            if (
+                link.is_up()
+                and link.last_hw_at is not None
+                and nowm - link.last_hw_at > HW_STALE_S
+                and link.nfc_error != "no-report"
+            ):
+                print(
+                    f"[HW] '{name}' no HW: report for {nowm - link.last_hw_at:.0f}s "
+                    f"— Pico main loop stuck?",
+                    flush=True,
+                )
+                link.nfc_status, link.nfc_error = "failed", "no-report"
+                _post_slot_status(name, "connected")
         connected = ble_controller.connected_names()
         if connected:
             nowm = time.monotonic()

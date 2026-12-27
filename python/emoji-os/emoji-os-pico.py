@@ -1,5 +1,5 @@
 # emoji os pico - Startup/connection indicator; white 5s then blue; red on BLE error
-VERSION = "0.5.9"
+VERSION = "0.6.0"
 
 # === Multiplayer Pairing ===
 # PAIR_NAME is this badge's slot name. A Zero pairs only if this value appears
@@ -1688,6 +1688,10 @@ print("NFC health: probe every {}s, HW:nfc=<ok|failed|missing>[;err=] every {}s;
 # === Main Loop ===
 while True:
     if _pending_game_end:
+        # The animation holds the main loop for up to ~10 s: report first so
+        # the Zero's 15 s no-report watchdog doesn't fire on a healthy badge.
+        _hw_report_in(0)
+        _hw_report_tick()
         _play_pending_game_end()
 
     _nfc_health_tick()
